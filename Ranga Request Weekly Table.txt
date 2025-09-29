@@ -1,0 +1,959 @@
+WITH 
+first_dates 
+AS 
+(
+SELECT 
+  CUSTOMER_KEY,
+  CUSTOMER_ID,
+  TO_DATE(FIRST_RESI_REQUESTED_DATE_KEY,'YYYYMMDD') AS FIRST_ORDER_DATE_RESI,
+  TO_DATE(FIRST_RESI_REQUESTED_DATE_KEY,'YYYYMMDD') + 84 AS post_intro_period,
+  MKTG_OPT_IN_INFO,
+  COHORT_ID
+FROM FD_DW.CUSTOMER_DIM 
+WHERE FIRST_RESI_REQUESTED_DATE_KEY != -1
+  AND CUSTOMER_KEY IS NOT NULL
+)
+,
+res_dates AS 
+(SELECT CUSTOMER_KEY, 
+       MAX(TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD')) AS last_order_delivery_date_resi
+FROM FD_DW.SALES_HEADER_FACT
+WHERE ((DELIVERY_TYPE != 'CORPORATE ' AND ADDRESS_TYPE != 'CORPORATE')
+    OR (DELIVERY_TYPE != 'CORPORATE' AND ADDRESS_TYPE IS NULL)) -- Not perfect but it does capture older orders
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND REQUESTED_DATE_KEY != -1
+  AND TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') < SYSDATE -- Do not include orders yet to be delivered
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+  AND INVOICED_TOTAL > 0 -- Do not include empty orders
+GROUP BY CUSTOMER_KEY
+)
+,
+promo_seeker AS
+(
+SELECT 
+  first_dates.CUSTOMER_KEY,
+  CASE WHEN ROUND(SUM( CASE WHEN DISCOUNT_AMOUNT > 10 THEN 1 ELSE 0 END) / COUNT(shf.CUSTOMER_KEY),2) > .33 
+    AND SUM(CASE WHEN DISCOUNT_AMOUNT > 10 THEN 1 ELSE 0 END) >= 3 THEN 1 ELSE 0 END AS promo_seeker_resi
+FROM FD_DW.SALES_HEADER_FACT shf
+INNER JOIN first_dates ON first_dates.CUSTOMER_KEY=shf.CUSTOMER_KEY
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') >=first_dates.post_intro_period -- Using this in join works, using in WHERE clause does not. 
+WHERE ((DELIVERY_TYPE != 'CORPORATE ' AND ADDRESS_TYPE != 'CORPORATE')
+    OR (DELIVERY_TYPE != 'CORPORATE' AND ADDRESS_TYPE IS NULL)) -- Not perfect but it does capture older orders
+    AND MAKEGOOD_ORDER_CODE NOT IN ('M','MO') -- not a make good order
+    AND REG_NON_CAN_FLAG = 'Y' -- not a cancelled order
+    AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') < SYSDATE -- Do not include orders yet to be delivered
+    AND shf.REQUESTED_DATE_KEY != -1 -- Remove missing dates
+    AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+GROUP BY first_dates.CUSTOMER_KEY
+)
+,
+del_pass_cust AS
+(SELECT  dpd.CUSTOMER_ID,
+  1 AS delivery_pass
+FROM FD_DW.DELIVERY_PASS_DIM dpd
+INNER JOIN first_dates fdc ON fdc.CUSTOMER_ID=dpd.CUSTOMER_ID
+WHERE CURRENT_INDICATOR='Y' AND STATUS='ACT'
+)
+,
+del_pass_status AS
+(
+SELECT DISTINCT dpm.CUSTOMER_ID,
+delivery_pass
+FROM FD_DW.DELIVERY_PASS_DIM dpm
+LEFT JOIN del_pass_cust dpc ON dpm.CUSTOMER_ID=dpc.CUSTOMER_ID
+)
+,
+freq_seg_most_recent AS
+(
+SELECT CUSTOMER_KEY,
+  MAX(CALENDAR_DATE) AS most_recent_date
+FROM FD_STG.MKT_FREQUENCY_SEGMENT_FISCAL
+WHERE CUSTOMER_KEY IS NOT NULL
+GROUP BY CUSTOMER_KEY
+)
+,
+freq_seg AS
+(
+SELECT fsmr.CUSTOMER_KEY,
+  fsf.ENT_RES AS frequency_segment_resi
+FROM FD_STG.MKT_FREQUENCY_SEGMENT_FISCAL fsf
+RIGHT JOIN freq_seg_most_recent fsmr 
+  ON fsmr.CUSTOMER_KEY=fsf.CUSTOMER_KEY
+    AND fsmr.most_recent_date=fsf.CALENDAR_DATE
+)
+,
+ct AS
+(
+SELECT CUSTOMER_ID,
+  CASE WHEN mini.CT_PROFILE='1' THEN 1 ELSE 0 END AS chefs_table
+FROM FD_DW.CUSTOMER_MINI_DIM mini
+WHERE CUSTOMER_ID != -1
+)
+,
+ -- Customer's activity status
+ -- Get cadence
+record_order_res AS (
+SELECT DISTINCT CUSTOMER_KEY,
+  ORDER_CREATION_DATE_KEY,
+  LAG(ORDER_CREATION_DATE_KEY,1) OVER(PARTITION BY CUSTOMER_KEY ORDER BY ORDER_CREATION_DATE_KEY ASC) AS lag_date,
+  ROW_NUMBER() OVER(PARTITION BY CUSTOMER_KEY ORDER BY ORDER_CREATION_DATE_KEY DESC) AS rows_to_keep
+FROM FD_DW.SALES_HEADER_FACT
+INNER JOIN res_dates
+USING(CUSTOMER_KEY)
+WHERE ((DELIVERY_TYPE != 'CORPORATE ' AND ADDRESS_TYPE != 'CORPORATE')
+    OR (DELIVERY_TYPE != 'CORPORATE' AND ADDRESS_TYPE IS NULL)) -- Not perfect but it does capture older orders
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') BETWEEN '01-JAN-01' AND SYSDATE -- Do not include orders yet to be delivered
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+)
+,
+cadences_res AS 
+ (
+SELECT CUSTOMER_KEY,
+  MEDIAN(to_date(ORDER_CREATION_DATE_KEY,'YYYYMMDD') - to_date(lag_date,'YYYYMMDD')) AS med_cadence_resi,
+  CASE WHEN MEDIAN(to_date(ORDER_CREATION_DATE_KEY,'YYYYMMDD') - to_date(lag_date,'YYYYMMDD')) < 10 THEN 10 ELSE MEDIAN(to_date(ORDER_CREATION_DATE_KEY,'YYYYMMDD') - to_date(lag_date,'YYYYMMDD')) END AS reference_cadence_resi
+FROM record_order_res
+WHERE rows_to_keep <= 6
+GROUP BY CUSTOMER_KEY)
+,
+cadence_dates AS
+(
+SELECT 
+  first_dates.*,
+  res_dates.last_order_delivery_date_resi,
+  ROUND(SYSDATE - res_dates.last_order_delivery_date_resi, 2) AS days_since_last_order_resi,
+  ROUND(SYSDATE - first_dates.first_order_date_resi,2) AS days_since_first_order_resi,
+  cr.med_cadence_resi,
+  cr.reference_cadence_resi
+FROM first_dates
+LEFT JOIN cadences_res cr ON cr.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
+LEFT JOIN res_dates ON first_dates.CUSTOMER_KEY=res_dates.CUSTOMER_KEY
+)
+,
+dates_status AS
+(
+SELECT cadence_dates.*,
+  CASE 
+    WHEN days_since_first_order_resi < 85 THEN 'New'
+    WHEN days_since_last_order_resi < 10*reference_cadence_resi THEN 'Active'
+    ELSE 'Lost' END AS activity_status,
+  CASE 
+    WHEN days_since_last_order_resi < reference_cadence_resi THEN 'Early'
+    WHEN days_since_last_order_resi < 2*reference_cadence_resi THEN 'Standard'
+    WHEN days_since_last_order_resi < 3*reference_cadence_resi THEN 'Critical'
+    ELSE 'Endangered' END AS churn_risk_status
+FROM cadence_dates
+)
+,
+l1w AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L1W_ORDERS_RESI,
+   SUM(INVOICED_TOTAL) AS L1W_SALES_RESI,
+   ROUND(AVG(INVOICED_TOTAL),2) AS L1W_AOV_RESI
+FROM FD_DW.SALES_HEADER_FACT
+WHERE ((DELIVERY_TYPE != 'CORPORATE ' AND ADDRESS_TYPE != 'CORPORATE')
+    OR (DELIVERY_TYPE != 'CORPORATE' AND ADDRESS_TYPE IS NULL)) -- Not perfect but it does capture older orders
+  AND SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 7
+  AND TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') < SYSDATE -- Do not include orders yet to be delivered
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+GROUP BY CUSTOMER_KEY
+)
+,
+l4w AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L4W_ORDERS_RESI,
+   SUM(INVOICED_TOTAL) AS L4W_SALES_RESI,
+   ROUND(AVG(INVOICED_TOTAL),2) AS L4W_AOV_RESI
+FROM FD_DW.SALES_HEADER_FACT
+WHERE ((DELIVERY_TYPE != 'CORPORATE ' AND ADDRESS_TYPE != 'CORPORATE')
+    OR (DELIVERY_TYPE != 'CORPORATE' AND ADDRESS_TYPE IS NULL)) -- Not perfect but it does capture older orders
+  AND SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 28
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD')< SYSDATE -- Do not include orders yet to be delivered
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+GROUP BY CUSTOMER_KEY
+)
+,
+l12w AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L12W_ORDERS_RESI,
+   SUM(INVOICED_TOTAL) AS L12W_SALES_RESI,
+   ROUND(AVG(INVOICED_TOTAL),2) AS L12W_AOV_RESI
+FROM FD_DW.SALES_HEADER_FACT
+WHERE ((DELIVERY_TYPE != 'CORPORATE ' AND ADDRESS_TYPE != 'CORPORATE')
+    OR (DELIVERY_TYPE != 'CORPORATE' AND ADDRESS_TYPE IS NULL)) -- Not perfect but it does capture older orders
+  AND SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 84
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') < SYSDATE -- Do not include orders yet to be delivered
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+GROUP BY CUSTOMER_KEY
+)
+,
+l52w AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L52W_ORDERS_RESI,
+   SUM(INVOICED_TOTAL) AS L52W_SALES_RESI,
+   ROUND(AVG(INVOICED_TOTAL),2) AS L52W_AOV_RESI
+FROM FD_DW.SALES_HEADER_FACT
+WHERE ((DELIVERY_TYPE != 'CORPORATE ' AND ADDRESS_TYPE != 'CORPORATE')
+    OR (DELIVERY_TYPE != 'CORPORATE' AND ADDRESS_TYPE IS NULL)) -- Not perfect but it does capture older orders
+  AND SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 365
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') < SYSDATE -- Do not include orders yet to be delivered
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+GROUP BY CUSTOMER_KEY
+)
+,
+most_recent_weeks AS
+(
+SELECT l1w.CUSTOMER_KEY,
+  l1w.L1W_ORDERS_RESI,
+  l1w.L1W_SALES_RESI,
+  l1w.L1W_AOV_RESI,
+  l4w.L4W_ORDERS_RESI,
+  l4w.L4W_SALES_RESI,
+  l4w.L4W_AOV_RESI,
+  l12w.L12W_ORDERS_RESI,
+  l12w.L12W_SALES_RESI,
+  l12w.L12W_AOV_RESI,
+  l52w.L52W_ORDERS_RESI,
+  l52w.L52W_SALES_RESI,
+  l52w.L52W_AOV_RESI
+FROM l1w
+LEFT JOIN l4w ON l4w.CUSTOMER_KEY=l1w.CUSTOMER_KEY
+LEFT JOIN l12w ON l12w.CUSTOMER_KEY=l1w.CUSTOMER_KEY
+LEFT JOIN l52w ON l52w.CUSTOMER_KEY=l1w.CUSTOMER_KEY
+)
+,
+first_4week AS
+(
+SELECT CUSTOMER_KEY,
+  first_order_date_resi, 
+  first_order_date_resi + INTERVAL '28' DAY AS first_four_weeks
+FROM first_dates
+)
+,
+f4w AS
+(
+SELECT first_4week.CUSTOMER_KEY,
+   COUNT(*) AS F4W_ORDERS_RESI,
+   SUM(shf.INVOICED_TOTAL) AS F4W_SALES_RESI,
+   ROUND(AVG(shf.INVOICED_TOTAL),2) AS F4W_AOV_RESI
+FROM first_4week  
+INNER JOIN FD_DW.SALES_HEADER_FACT shf
+  ON shf.CUSTOMER_KEY=first_4week.CUSTOMER_KEY
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') < first_4week.first_four_weeks
+WHERE ((shf.DELIVERY_TYPE != 'CORPORATE ' AND shf.ADDRESS_TYPE != 'CORPORATE')
+    OR (shf.DELIVERY_TYPE != 'CORPORATE' AND shf.ADDRESS_TYPE IS NULL)) -- Not perfect but it does capture older orders
+  AND shf.MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND shf.REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND shf.INVOICED_TOTAL > 0 -- Do not include empty orders
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') < SYSDATE -- Do not include orders yet to be delivered
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+
+GROUP BY first_4week.CUSTOMER_KEY
+)
+,
+first_12week AS
+(
+SELECT CUSTOMER_KEY,
+  first_order_date_resi, 
+  first_order_date_resi + 84 AS first_12week
+FROM first_dates
+)
+,
+f12w AS
+(
+SELECT first_12week.CUSTOMER_KEY,
+   COUNT(*) AS F12W_ORDERS_RESI,
+   SUM(shf.INVOICED_TOTAL) AS F12W_SALES_RESI,
+   ROUND(AVG(shf.INVOICED_TOTAL),2) AS F12W_AOV_RESI
+FROM first_12week
+INNER JOIN FD_DW.SALES_HEADER_FACT shf 
+  ON shf.CUSTOMER_KEY=first_12week.CUSTOMER_KEY
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') <= first_12week.first_12week
+WHERE ((shf.DELIVERY_TYPE != 'CORPORATE ' AND shf.ADDRESS_TYPE != 'CORPORATE')
+    OR (shf.DELIVERY_TYPE != 'CORPORATE' AND shf.ADDRESS_TYPE IS NULL)) -- Not perfect but it does capture older orders
+  AND shf.MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND shf.REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND shf.INVOICED_TOTAL > 0 -- Do not include empty orders
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') < SYSDATE -- Do not include orders yet to be delivered
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+GROUP BY first_12week.CUSTOMER_KEY
+)
+,
+first_52week AS
+(
+SELECT CUSTOMER_KEY,
+  first_order_date_resi, 
+  first_order_date_resi + 365 AS first_52week
+FROM first_dates
+),
+f52w AS
+(
+SELECT first_52week.CUSTOMER_KEY,
+   COUNT(*) AS F52W_ORDERS_RESI,
+   SUM(shf.INVOICED_TOTAL) AS F52W_SALES_RESI,
+   ROUND(AVG(shf.INVOICED_TOTAL),2) AS F52W_AOV_RESI
+FROM first_52week
+INNER JOIN FD_DW.SALES_HEADER_FACT shf 
+  ON shf.CUSTOMER_KEY=first_52week.CUSTOMER_KEY
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') <= first_52week.first_52week
+WHERE ((shf.DELIVERY_TYPE != 'CORPORATE ' AND shf.ADDRESS_TYPE != 'CORPORATE')
+    OR (shf.DELIVERY_TYPE != 'CORPORATE' AND shf.ADDRESS_TYPE IS NULL)) -- Not perfect but it does capture older orders
+  AND shf.MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND shf.REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND shf.INVOICED_TOTAL > 0 -- Do not include empty orders
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') < SYSDATE -- Do not include orders yet to be delivered
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+GROUP BY first_52week.CUSTOMER_KEY
+)
+,
+first_few_weeks AS
+(
+SELECT f4w.CUSTOMER_KEY,
+  f4w.F4W_ORDERS_RESI,
+  f4w.F4W_SALES_RESI,
+  f4w.F4W_AOV_RESI,
+  f12w.F12W_ORDERS_RESI,
+  f12w.F12W_SALES_RESI,
+  f12w.F12W_AOV_RESI,
+  f52w.F52W_ORDERS_RESI,
+  f52w.F52W_SALES_RESI,
+  f52w.F52W_AOV_RESI
+FROM f4w
+LEFT JOIN f12w ON f12w.CUSTOMER_KEY=f4w.CUSTOMER_KEY
+LEFT JOIN f52W ON f52w.CUSTOMER_KEY=f4w.CUSTOMER_KEY
+)
+,
+res_vals AS
+(
+SELECT 
+  first_dates.CUSTOMER_KEY,
+  first_dates.CUSTOMER_ID,
+  first_dates.FIRST_ORDER_DATE_RESI,
+  first_dates.mktg_opt_in_info,
+  first_dates.cohort_id,
+  res_dates.last_order_delivery_date_resi,
+  promo_seeker.promo_seeker_resi,
+  CASE WHEN del_pass_status.delivery_pass = 1 THEN 1 ELSE 0 END AS delivery_pass,
+  freq_seg.frequency_segment_resi,
+--  ct.chefs_table,
+  dates_status.activity_status,
+  dates_status.churn_risk_status,
+  dates_status.med_cadence_resi,
+  dates_status.reference_cadence_resi,
+  most_recent_weeks.L1W_ORDERS_resi,
+  most_recent_weeks.L1W_SALES_resi,
+  most_recent_weeks.L1W_AOV_resi,
+  most_recent_weeks.L4W_ORDERS_resi,
+  most_recent_weeks.L4W_SALES_resi,
+  most_recent_weeks.L4W_AOV_resi,
+  most_recent_weeks.L12W_ORDERS_resi,
+  most_recent_weeks.L12W_SALES_resi,
+  most_recent_weeks.L12W_AOV_resi,
+  most_recent_weeks.L52W_ORDERS_resi,
+  most_recent_weeks.L52W_SALES_resi,
+  most_recent_weeks.L52W_AOV_resi,
+  first_few_weeks.F4W_ORDERS_resi,
+  first_few_weeks.F4W_SALES_resi,
+  first_few_weeks.F4W_AOV_resi,
+  first_few_weeks.F12W_ORDERS_resi,
+  first_few_weeks.F12W_SALES_resi,
+  first_few_weeks.F12W_AOV_resi,
+  first_few_weeks.F52W_ORDERS_resi,
+  first_few_weeks.F52W_SALES_resi,
+  first_few_weeks.F52W_AOV_resi
+FROM first_dates
+LEFT JOIN res_dates ON res_dates.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
+LEFT JOIN promo_seeker ON promo_seeker.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
+LEFT JOIN del_pass_status ON del_pass_status.CUSTOMER_ID=first_dates.CUSTOMER_ID
+LEFT JOIN freq_seg on freq_seg.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
+--LEFT JOIN ct ON ct.CUSTOMER_id=first_dates.CUSTOMER_ID
+LEFT JOIN dates_status ON dates_status.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
+LEFT JOIN most_recent_weeks ON most_recent_weeks.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
+LEFT JOIN first_few_weeks ON first_few_weeks.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
+)
+,
+first_dates_corp
+AS 
+(
+SELECT 
+  CUSTOMER_KEY,
+  CUSTOMER_ID,
+  TO_DATE(FIRST_CORP_REQUESTED_DATE_KEY,'YYYYMMDD') AS FIRST_ORDER_DATE_corp,
+  TO_DATE(FIRST_CORP_REQUESTED_DATE_KEY,'YYYYMMDD') + 84 AS post_intro_period_corp
+FROM FD_DW.CUSTOMER_DIM 
+WHERE FIRST_CORP_REQUESTED_DATE_KEY != -1
+)
+,
+corp_dates AS 
+(SELECT CUSTOMER_KEY, 
+       MAX(TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD')) AS last_order_delivery_date_corp--,
+FROM FD_DW.SALES_HEADER_FACT
+WHERE (DELIVERY_TYPE = 'CORPORATE' OR ADDRESS_TYPE = 'CORPORATE') -- Not perfect but it does capture older orders
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND REQUESTED_DATE_KEY != -1
+  AND TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') < SYSDATE -- Do not include orders yet to be delivered
+  AND INVOICED_TOTAL > 0 -- Do not include empty orders
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+GROUP BY CUSTOMER_KEY
+)
+
+,
+freq_seg_most_recent_corp AS
+(
+SELECT fdc.CUSTOMER_KEY,
+  MAX(fsf.CALENDAR_DATE) AS most_recent_date
+FROM FD_STG.MKT_FREQUENCY_SEGMENT_FISCAL fsf
+INNER JOIN first_dates_corp fdc ON fdc.CUSTOMER_KEY=fsf.CUSTOMER_KEY
+GROUP BY fdc.CUSTOMER_KEY
+)
+,
+freq_seg_corp AS
+(
+SELECT fsmrc.CUSTOMER_KEY,
+  fsf.ENT_CORP AS frequency_segment_corp
+FROM FD_STG.MKT_FREQUENCY_SEGMENT_FISCAL fsf
+LEFT JOIN freq_seg_most_recent_corp fsmrc 
+  ON fsmrc.CUSTOMER_KEY=fsf.CUSTOMER_KEY
+    AND fsmrc.most_recent_date=fsf.CALENDAR_DATE
+ORDER BY fsmrc.CUSTOMER_KEY
+)
+,
+record_order_corp AS (
+SELECT DISTINCT CUSTOMER_KEY,
+  ORDER_CREATION_DATE_KEY,
+  LAG(ORDER_CREATION_DATE_KEY,1) OVER(PARTITION BY CUSTOMER_KEY ORDER BY ORDER_CREATION_DATE_KEY ASC) AS lag_date,
+  ROW_NUMBER() OVER(PARTITION BY CUSTOMER_KEY ORDER BY ORDER_CREATION_DATE_KEY DESC) AS rows_to_keep
+FROM FD_DW.SALES_HEADER_FACT 
+INNER JOIN corp_dates
+USING(CUSTOMER_KEY)
+WHERE (DELIVERY_TYPE =  'CORPORATE' OR ADDRESS_TYPE = 'CORPORATE') -- Not perfect but it does capture older orders
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+)
+,
+cadences_corp AS 
+ (
+SELECT CUSTOMER_KEY,
+  MEDIAN(to_date(ORDER_CREATION_DATE_KEY,'YYYYMMDD') - to_date(lag_date,'YYYYMMDD')) AS med_cadence_corp,
+  CASE WHEN MEDIAN(to_date(ORDER_CREATION_DATE_KEY,'YYYYMMDD') - to_date(lag_date,'YYYYMMDD')) < 10 THEN 10 ELSE MEDIAN(to_date(ORDER_CREATION_DATE_KEY,'YYYYMMDD') - to_date(lag_date,'YYYYMMDD')) END AS reference_cadence_corp
+FROM record_order_corp
+WHERE rows_to_keep <= 6
+GROUP BY CUSTOMER_KEY
+)
+,
+cadence_dates_corp AS
+(
+SELECT 
+  first_dates_corp.*,
+  corp_dates.last_order_delivery_date_corp,
+  ROUND(SYSDATE - corp_dates.last_order_delivery_date_corp, 2) AS days_since_last_order_corp,
+  ROUND(SYSDATE - first_dates_corp.first_order_date_corp,2) AS days_since_first_order_corp,
+  cr.med_cadence_corp,
+  cr.reference_cadence_corp
+FROM first_dates_corp
+LEFT JOIN cadences_corp cr ON cr.CUSTOMER_KEY=first_dates_corp.CUSTOMER_KEY
+LEFT JOIN corp_dates ON first_dates_corp.CUSTOMER_KEY=corp_dates.CUSTOMER_KEY
+)
+,
+dates_status_corp AS
+(
+SELECT cadence_dates_corp.*,
+  CASE 
+    WHEN days_since_first_order_corp < 85 THEN 'New'
+    WHEN days_since_last_order_corp < 10*reference_cadence_corp THEN 'Active'
+    ELSE 'Lost' END AS activity_status_corp,
+  CASE 
+    WHEN days_since_last_order_corp < reference_cadence_corp THEN 'Early'
+    WHEN days_since_last_order_corp < 2*reference_cadence_corp THEN 'Standard'
+    WHEN days_since_last_order_corp < 3*reference_cadence_corp THEN 'Critical'
+    ELSE 'Endangered' END AS churn_risk_status_corp
+FROM cadence_dates_corp
+)
+,
+l1w_corp AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L1W_ORDERS_corp,
+   SUM(INVOICED_TOTAL) AS L1W_SALES_corp,
+   ROUND(AVG(INVOICED_TOTAL),2) AS L1W_AOV_corp
+FROM FD_DW.SALES_HEADER_FACT
+WHERE (DELIVERY_TYPE =  'CORPORATE' OR ADDRESS_TYPE = 'CORPORATE')
+  AND SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 7
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+GROUP BY CUSTOMER_KEY
+)
+,
+l4w_corp AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L4W_ORDERS_corp,
+   SUM(INVOICED_TOTAL) AS L4W_SALES_corp,
+   ROUND(AVG(INVOICED_TOTAL),2) AS L4W_AOV_corp
+FROM FD_DW.SALES_HEADER_FACT
+WHERE (DELIVERY_TYPE =  'CORPORATE' OR ADDRESS_TYPE = 'CORPORATE')
+  AND SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 28
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+GROUP BY CUSTOMER_KEY
+)
+,
+l12w_corp AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L12W_ORDERS_corp,
+   SUM(INVOICED_TOTAL) AS L12W_SALES_corp,
+   ROUND(AVG(INVOICED_TOTAL),2) AS L12W_AOV_corp
+FROM FD_DW.SALES_HEADER_FACT
+WHERE (DELIVERY_TYPE =  'CORPORATE' OR ADDRESS_TYPE = 'CORPORATE')
+  AND SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 84
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+GROUP BY CUSTOMER_KEY
+)
+,
+l52w_corp AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L52W_ORDERS_corp,
+   SUM(INVOICED_TOTAL) AS L52W_SALES_corp,
+   ROUND(AVG(INVOICED_TOTAL),2) AS L52W_AOV_corp
+FROM FD_DW.SALES_HEADER_FACT
+WHERE (DELIVERY_TYPE =  'CORPORATE' OR ADDRESS_TYPE = 'CORPORATE') -- Not perfect but it does capture older orders
+  AND SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 365
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+GROUP BY CUSTOMER_KEY
+)
+,
+most_recent_weeks_corp AS
+(
+SELECT l1w_corp.CUSTOMER_KEY,
+  l1w_corp.L1W_ORDERS_corp,
+  l1w_corp.L1W_SALES_corp,
+  l1w_corp.L1W_AOV_corp,
+  l4w_corp.L4W_ORDERS_corp,
+  l4w_corp.L4W_SALES_corp,
+  l4w_corp.L4W_AOV_corp,
+  l12w_corp.L12W_ORDERS_corp,
+  l12w_corp.L12W_SALES_corp,
+  l12w_corp.L12W_AOV_corp,
+  l52w_corp.L52W_ORDERS_corp,
+  l52w_corp.L52W_SALES_corp,
+  l52w_corp.L52W_AOV_corp
+FROM l1w_corp
+LEFT JOIN l4w_corp ON l4w_corp.CUSTOMER_KEY=l1w_corp.CUSTOMER_KEY
+LEFT JOIN l12w_corp ON l12w_corp.CUSTOMER_KEY=l1w_corp.CUSTOMER_KEY
+LEFT JOIN l52w_corp ON l52w_corp.CUSTOMER_KEY=l1w_corp.CUSTOMER_KEY
+)
+,
+first_4week_corp AS
+(
+SELECT CUSTOMER_KEY,
+  first_order_date_corp, 
+  first_order_date_corp + INTERVAL '28' DAY AS first_four_weeks
+FROM first_dates_corp
+)
+,
+f4w_corp AS
+(
+SELECT first_4week_corp.CUSTOMER_KEY,
+   COUNT(*) AS F4W_ORDERS_corp,
+   SUM(shf.INVOICED_TOTAL) AS F4W_SALES_corp,
+   ROUND(AVG(shf.INVOICED_TOTAL),2) AS F4W_AOV_corp
+FROM first_4week_corp  
+INNER JOIN FD_DW.SALES_HEADER_FACT shf
+  ON shf.CUSTOMER_KEY=first_4week_corp.CUSTOMER_KEY
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') < first_4week_corp.first_four_weeks
+WHERE (DELIVERY_TYPE =  'CORPORATE' OR ADDRESS_TYPE = 'CORPORATE')
+  AND shf.MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND shf.REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND shf.INVOICED_TOTAL > 0 -- Do not include empty orders
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') BETWEEN '01-JAN-01' AND SYSDATE -- Do not include orders yet to be delivered
+
+GROUP BY first_4week_corp.CUSTOMER_KEY
+)
+,
+first_12week_corp AS
+(
+SELECT CUSTOMER_KEY,
+  first_order_date_corp, 
+  first_order_date_corp + 84 AS first_12week
+FROM first_dates_corp
+)
+,
+f12w_corp AS
+(
+SELECT first_12week_corp.CUSTOMER_KEY,
+   COUNT(*) AS F12W_ORDERS_corp,
+   SUM(shf.INVOICED_TOTAL) AS F12W_SALES_corp,
+   ROUND(AVG(shf.INVOICED_TOTAL),2) AS F12W_AOV_corp
+FROM first_12week_corp
+INNER JOIN FD_DW.SALES_HEADER_FACT shf 
+  ON shf.CUSTOMER_KEY=first_12week_corp.CUSTOMER_KEY
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') <= first_12week_corp.first_12week
+WHERE (DELIVERY_TYPE =  'CORPORATE' OR ADDRESS_TYPE = 'CORPORATE')
+  AND shf.MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND shf.REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND shf.INVOICED_TOTAL > 0 -- Do not include empty orders
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') BETWEEN '01-JAN-01' AND SYSDATE -- Do not include orders yet to be delivered
+GROUP BY first_12week_corp.CUSTOMER_KEY
+)
+,
+first_52week_corp AS
+(
+SELECT CUSTOMER_KEY,
+  first_order_date_corp, 
+  first_order_date_corp + 365 AS first_52week
+FROM first_dates_corp
+),
+f52w_corp AS
+(
+SELECT first_52week_corp.CUSTOMER_KEY,
+   COUNT(*) AS F52W_ORDERS_corp,
+   SUM(shf.INVOICED_TOTAL) AS F52W_SALES_corp,
+   ROUND(AVG(shf.INVOICED_TOTAL),2) AS F52W_AOV_corp
+FROM first_52week_corp
+INNER JOIN FD_DW.SALES_HEADER_FACT shf 
+  ON shf.CUSTOMER_KEY=first_52week_corp.CUSTOMER_KEY
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') <= first_52week_corp.first_52week
+WHERE (DELIVERY_TYPE =  'CORPORATE' OR ADDRESS_TYPE = 'CORPORATE')
+  AND shf.MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND shf.REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND shf.INVOICED_TOTAL > 0 -- Do not include empty orders
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') BETWEEN '01-JAN-01' AND SYSDATE -- Do not include orders yet to be delivered
+GROUP BY first_52week_corp.CUSTOMER_KEY
+)
+,
+first_few_weeks_corp AS
+(
+SELECT f4w_corp.CUSTOMER_KEY,
+  f4w_corp.F4W_ORDERS_corp,
+  f4w_corp.F4W_SALES_corp,
+  f4w_corp.F4W_AOV_corp,
+  f12w_corp.F12W_ORDERS_corp,
+  f12w_corp.F12W_SALES_corp,
+  f12w_corp.F12W_AOV_corp,
+  f52w_corp.F52W_ORDERS_corp,
+  f52w_corp.F52W_SALES_corp,
+  f52w_corp.F52W_AOV_corp
+FROM f4w_corp
+LEFT JOIN f12w_corp ON f12w_corp.CUSTOMER_KEY=f4w_corp.CUSTOMER_KEY
+LEFT JOIN f52W_corp ON f52w_corp.CUSTOMER_KEY=f4w_corp.CUSTOMER_KEY
+)
+,
+corp_vals AS
+(
+SELECT 
+  first_dates_corp.CUSTOMER_KEY,
+  first_dates_corp.CUSTOMER_ID,
+  first_dates_corp.FIRST_ORDER_DATE_corp,
+  corp_dates.last_order_delivery_date_corp,
+  freq_seg_corp.frequency_segment_corp,
+  dates_status_corp.med_cadence_corp,
+  dates_status_corp.reference_cadence_corp,
+  dates_status_corp.churn_risk_status_corp,
+  dates_status_corp.activity_status_corp,
+  most_recent_weeks_corp.L1W_ORDERS_corp,
+  most_recent_weeks_corp.L1W_SALES_corp,
+  most_recent_weeks_corp.L1W_AOV_corp,
+  most_recent_weeks_corp.L4W_ORDERS_corp,
+  most_recent_weeks_corp.L4W_SALES_corp,
+  most_recent_weeks_corp.L4W_AOV_corp,
+  most_recent_weeks_corp.L12W_ORDERS_corp,
+  most_recent_weeks_corp.L12W_SALES_corp,
+  most_recent_weeks_corp.L12W_AOV_corp,
+  most_recent_weeks_corp.L52W_ORDERS_corp,
+  most_recent_weeks_corp.L52W_SALES_corp,
+  most_recent_weeks_corp.L52W_AOV_corp,
+  first_few_weeks_corp.F4W_ORDERS_corp,
+  first_few_weeks_corp.F4W_SALES_corp,
+  first_few_weeks_corp.F4W_AOV_corp,
+  first_few_weeks_corp.F12W_ORDERS_corp,
+  first_few_weeks_corp.F12W_SALES_corp,
+  first_few_weeks_corp.F12W_AOV_corp,
+  first_few_weeks_corp.F52W_ORDERS_corp,
+  first_few_weeks_corp.F52W_SALES_corp,
+  first_few_weeks_corp.F52W_AOV_corp
+FROM first_dates_corp
+LEFT JOIN corp_dates ON corp_dates.CUSTOMER_KEY=first_dates_corp.CUSTOMER_KEY
+LEFT JOIN freq_seg_corp on freq_seg_corp.CUSTOMER_KEY=first_dates_corp.CUSTOMER_KEY
+LEFT JOIN dates_status_corp ON dates_status_corp.CUSTOMER_KEY=first_dates_corp.CUSTOMER_KEY
+LEFT JOIN most_recent_weeks_corp ON most_recent_weeks_corp.CUSTOMER_KEY=first_dates_corp.CUSTOMER_KEY
+LEFT JOIN first_few_weeks_corp ON first_few_weeks_corp.CUSTOMER_KEY=first_dates_corp.CUSTOMER_KEY
+WHERE first_dates_corp.CUSTOMER_KEY IS NOT NULL
+)
+,
+first_dates_ent 
+AS 
+(
+SELECT 
+  CUSTOMER_KEY,
+  CUSTOMER_ID,
+  TO_DATE(FIRST_RESI_REQUESTED_DATE_KEY,'YYYYMMDD') AS FIRST_ORDER_DATE_ENT,
+  TO_DATE(FIRST_RESI_REQUESTED_DATE_KEY,'YYYYMMDD') + 84 AS post_intro_period_ent
+FROM FD_DW.CUSTOMER_DIM 
+WHERE FIRST_RESI_REQUESTED_DATE_KEY != -1
+  AND CUSTOMER_KEY IS NOT NULL
+)
+,
+l1w_ent AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L1W_ORDERS_ent,
+   SUM(INVOICE_SUB_TOTAL_FINANCE) AS L1W_SALES_ent,
+   ROUND(AVG(INVOICE_SUB_TOTAL_FINANCE),2) AS L1W_AOV_ent
+FROM FD_DW.SALES_HEADER_FACT
+WHERE SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 7
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+GROUP BY CUSTOMER_KEY
+)
+,
+l4w_ent AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L4W_ORDERS_ent,
+   SUM(INVOICE_SUB_TOTAL_FINANCE) AS L4W_SALES_ent,
+   ROUND(AVG(INVOICE_SUB_TOTAL_FINANCE),2) AS L4W_AOV_ent
+FROM FD_DW.SALES_HEADER_FACT
+WHERE SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 28
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+GROUP BY CUSTOMER_KEY
+)
+,
+l12w_ent AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L12W_ORDERS_ent,
+   SUM(INVOICE_SUB_TOTAL_FINANCE) AS L12W_SALES_ent,
+   ROUND(AVG(INVOICE_SUB_TOTAL_FINANCE),2) AS L12W_AOV_ent
+FROM FD_DW.SALES_HEADER_FACT
+WHERE SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 84
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+GROUP BY CUSTOMER_KEY
+)
+,
+l52w_ent AS 
+(
+SELECT CUSTOMER_KEY,
+   COUNT(*) AS L52W_ORDERS_ent,
+   SUM(INVOICE_SUB_TOTAL_FINANCE) AS L52W_SALES_ent,
+   ROUND(AVG(INVOICE_SUB_TOTAL_FINANCE),2) AS L52W_AOV_ent
+FROM FD_DW.SALES_HEADER_FACT
+WHERE SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 365
+  AND MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND SUBSTR(TO_CHAR(REQUESTED_DATE_KEY), 7, 2) BETWEEN '01' AND '31'
+  AND REQUESTED_DATE_KEY != -1 -- Remove missing dates
+GROUP BY CUSTOMER_KEY
+)
+,
+most_recent_weeks_ent AS
+(
+SELECT l1w_ent.CUSTOMER_KEY,
+  l1w_ent.L1W_ORDERS_ent,
+  l1w_ent.L1W_SALES_ent,
+  l1w_ent.L1W_AOV_ent,
+  l4w_ent.L4W_ORDERS_ent,
+  l4w_ent.L4W_SALES_ent,
+  l4w_ent.L4W_AOV_ent,
+  l12w_ent.L12W_ORDERS_ent,
+  l12w_ent.L12W_SALES_ent,
+  l12w_ent.L12W_AOV_ent,
+  l52w_ent.L52W_ORDERS_ent,
+  l52w_ent.L52W_SALES_ent,
+  l52w_ent.L52W_AOV_ent
+FROM l1w_ent
+LEFT JOIN l4w_ent ON l4w_ent.CUSTOMER_KEY=l1w_ent.CUSTOMER_KEY
+LEFT JOIN l12w_ent ON l12w_ent.CUSTOMER_KEY=l1w_ent.CUSTOMER_KEY
+LEFT JOIN l52w_ent ON l52w_ent.CUSTOMER_KEY=l1w_ent.CUSTOMER_KEY
+)
+,
+first_4week_ent AS
+(
+SELECT CUSTOMER_KEY,
+  first_order_date_ent, 
+  first_order_date_ent + INTERVAL '28' DAY AS first_four_weeks
+FROM first_dates_ent
+)
+,
+f4w_ent AS
+(
+SELECT first_4week_ent.CUSTOMER_KEY,
+   COUNT(*) AS F4W_ORDERS_ent,
+   SUM(shf.INVOICE_SUB_TOTAL_FINANCE) AS F4W_SALES_ent,
+   ROUND(AVG(shf.INVOICE_SUB_TOTAL_FINANCE),2) AS F4W_AOV_ent
+FROM first_4week_ent  
+INNER JOIN FD_DW.SALES_HEADER_FACT shf
+  ON shf.CUSTOMER_KEY=first_4week_ent.CUSTOMER_KEY
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') < first_4week_ent.first_four_weeks
+WHERE SYSDATE - TO_DATE(REQUESTED_DATE_KEY,'YYYYMMDD') <= 365
+  AND shf.MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND shf.REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND shf.INVOICE_SUB_TOTAL_FINANCE > 0 -- Do not include empty orders
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') BETWEEN '01-JAN-01' AND SYSDATE -- Do not include orders yet to be delivered
+
+GROUP BY first_4week_ent.CUSTOMER_KEY
+)
+,
+first_12week_ent AS
+(
+SELECT CUSTOMER_KEY,
+  first_order_date_ent, 
+  first_order_date_ent + 84 AS first_12week
+FROM first_dates_ent
+)
+,
+f12w_ent AS
+(
+SELECT first_12week_ent.CUSTOMER_KEY,
+   COUNT(*) AS F12W_ORDERS_ent,
+   SUM(shf.INVOICE_SUB_TOTAL_FINANCE) AS F12W_SALES_ent,
+   ROUND(AVG(shf.INVOICE_SUB_TOTAL_FINANCE),2) AS F12W_AOV_ent
+FROM first_12week_ent
+INNER JOIN FD_DW.SALES_HEADER_FACT shf 
+  ON shf.CUSTOMER_KEY=first_12week_ent.CUSTOMER_KEY
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') <= first_12week_ent.first_12week
+WHERE shf.MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND shf.REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND shf.INVOICE_SUB_TOTAL_FINANCE > 0 -- Do not include empty orders
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') BETWEEN '01-JAN-01' AND SYSDATE -- Do not include orders yet to be delivered
+GROUP BY first_12week_ent.CUSTOMER_KEY
+)
+,
+first_52week_ent AS
+(
+SELECT CUSTOMER_KEY,
+  first_order_date_ent, 
+  first_order_date_ent + 365 AS first_52week
+FROM first_dates_ent
+),
+f52w_ent AS
+(
+SELECT first_52week_ent.CUSTOMER_KEY,
+   COUNT(*) AS F52W_ORDERS_ent,
+   SUM(shf.INVOICE_SUB_TOTAL_FINANCE) AS F52W_SALES_ent,
+   ROUND(AVG(shf.INVOICE_SUB_TOTAL_FINANCE),2) AS F52W_AOV_ent
+FROM first_52week_ent
+INNER JOIN FD_DW.SALES_HEADER_FACT shf 
+  ON shf.CUSTOMER_KEY=first_52week_ent.CUSTOMER_KEY
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') <= first_52week_ent.first_52week
+WHERE shf.MAKEGOOD_ORDER_CODE NOT IN ('M', 'MO') -- Not a make good order
+  AND shf.REG_NON_CAN_FLAG = 'Y' -- Not a cancelled order
+  AND shf.INVOICE_SUB_TOTAL_FINANCE > 0 -- Do not include empty orders
+  AND TO_DATE(shf.REQUESTED_DATE_KEY,'YYYYMMDD') BETWEEN '01-JAN-01' AND SYSDATE -- Do not include orders yet to be delivered
+GROUP BY first_52week_ent.CUSTOMER_KEY
+)
+,
+first_few_weeks_ent AS
+(
+SELECT f4w_ent.CUSTOMER_KEY,
+  f4w_ent.F4W_ORDERS_ent,
+  f4w_ent.F4W_SALES_ent,
+  f4w_ent.F4W_AOV_ent,
+  f12w_ent.F12W_ORDERS_ent,
+  f12w_ent.F12W_SALES_ent,
+  f12w_ent.F12W_AOV_ent,
+  f52w_ent.F52W_ORDERS_ent,
+  f52w_ent.F52W_SALES_ent,
+  f52w_ent.F52W_AOV_ent
+FROM f4w_ent
+LEFT JOIN f12w_ent ON f12w_ent.CUSTOMER_KEY=f4w_ent.CUSTOMER_KEY
+LEFT JOIN f52W_ent ON f52w_ent.CUSTOMER_KEY=f4w_ent.CUSTOMER_KEY
+)
+
+SELECT res_vals.*,
+  corp_vals.FIRST_ORDER_DATE_corp,
+  corp_vals.last_order_delivery_date_corp,
+  corp_vals.frequency_segment_corp,
+  corp_vals.med_cadence_corp,
+  corp_vals.reference_cadence_corp,
+  corp_vals.churn_risk_status_corp,
+  corp_vals.activity_status_corp,
+  corp_vals.L1W_ORDERS_corp,
+  corp_vals.L1W_SALES_corp,
+  corp_vals.L1W_AOV_corp,
+  corp_vals.L4W_ORDERS_corp,
+  corp_vals.L4W_SALES_corp,
+  corp_vals.L4W_AOV_corp,
+  corp_vals.L12W_ORDERS_corp,
+  corp_vals.L12W_SALES_corp,
+  corp_vals.L12W_AOV_corp,
+  corp_vals.L52W_ORDERS_corp,
+  corp_vals.L52W_SALES_corp,
+  corp_vals.L52W_AOV_corp,
+  corp_vals.F4W_ORDERS_corp,
+  corp_vals.F4W_SALES_corp,
+  corp_vals.F4W_AOV_corp,
+  corp_vals.F12W_ORDERS_corp,
+  corp_vals.F12W_SALES_corp,
+  corp_vals.F12W_AOV_corp,
+  corp_vals.F52W_ORDERS_corp,
+  corp_vals.F52W_SALES_corp,
+  corp_vals.F52W_AOV_corp,
+  most_recent_weeks_ent.L1W_ORDERS_ent,
+  most_recent_weeks_ent.L1W_SALES_ent,
+  most_recent_weeks_ent.L1W_AOV_ent,
+  most_recent_weeks_ent.L4W_ORDERS_ent,
+  most_recent_weeks_ent.L4W_SALES_ent,
+  most_recent_weeks_ent.L4W_AOV_ent,
+  most_recent_weeks_ent.L12W_ORDERS_ent,
+  most_recent_weeks_ent.L12W_SALES_ent,
+  most_recent_weeks_ent.L12W_AOV_ent,
+  most_recent_weeks_ent.L52W_ORDERS_ent,
+  most_recent_weeks_ent.L52W_SALES_ent,
+  most_recent_weeks_ent.L52W_AOV_ent,
+  first_few_weeks_ent.F4W_ORDERS_ent,
+  first_few_weeks_ent.F4W_SALES_ent,
+  first_few_weeks_ent.F4W_AOV_ent,
+  first_few_weeks_ent.F12W_ORDERS_ent,
+  first_few_weeks_ent.F12W_SALES_ent,
+  first_few_weeks_ent.F12W_AOV_ent,
+  first_few_weeks_ent.F52W_ORDERS_ent,
+  first_few_weeks_ent.F52W_SALES_ent,
+  first_few_weeks_ent.F52W_AOV_ent
+FROM res_vals
+LEFT JOIN corp_vals ON corp_vals.CUSTOMER_KEY=res_vals.CUSTOMER_KEY
+LEFT JOIN most_recent_weeks_ent ON most_recent_weeks_ent.CUSTOMER_KEY=res_vals.CUSTOMER_KEY
+LEFT JOIN first_few_weeks_ent ON first_few_weeks_ent.CUSTOMER_KEY=res_vals.CUSTOMER_KEY
+
+;
