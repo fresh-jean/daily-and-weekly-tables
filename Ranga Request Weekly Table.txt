@@ -1,3 +1,4 @@
+-- -- Weekly table
 WITH 
 first_dates 
 AS 
@@ -88,7 +89,7 @@ ct AS
 SELECT CUSTOMER_ID,
   CASE WHEN mini.CT_PROFILE='1' THEN 1 ELSE 0 END AS chefs_table
 FROM FD_DW.CUSTOMER_MINI_DIM mini
-WHERE CUSTOMER_ID != -1
+WHERE CUSTOMER_ID != '-1'
 )
 ,
  -- Customer's activity status
@@ -354,7 +355,7 @@ SELECT
   promo_seeker.promo_seeker_resi,
   CASE WHEN del_pass_status.delivery_pass = 1 THEN 1 ELSE 0 END AS delivery_pass,
   freq_seg.frequency_segment_resi,
---  ct.chefs_table,
+  ct.chefs_table,
   dates_status.activity_status,
   dates_status.churn_risk_status,
   dates_status.med_cadence_resi,
@@ -385,7 +386,7 @@ LEFT JOIN res_dates ON res_dates.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
 LEFT JOIN promo_seeker ON promo_seeker.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
 LEFT JOIN del_pass_status ON del_pass_status.CUSTOMER_ID=first_dates.CUSTOMER_ID
 LEFT JOIN freq_seg on freq_seg.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
---LEFT JOIN ct ON ct.CUSTOMER_id=first_dates.CUSTOMER_ID
+LEFT JOIN ct ON ct.CUSTOMER_id=first_dates.CUSTOMER_ID
 LEFT JOIN dates_status ON dates_status.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
 LEFT JOIN most_recent_weeks ON most_recent_weeks.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
 LEFT JOIN first_few_weeks ON first_few_weeks.CUSTOMER_KEY=first_dates.CUSTOMER_KEY
